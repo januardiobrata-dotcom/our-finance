@@ -1,0 +1,4 @@
+node_modules
+dist
+saldo-awal*.json
+*.local
