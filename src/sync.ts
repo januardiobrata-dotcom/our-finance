@@ -33,7 +33,7 @@ const fromRemote = (r: RemoteTx): Tx => ({
 /** Kirim semua transaksi yang menunggu: yang asli lebih dulu, pembalik sesudahnya. Aman diulang (kunci anti-duplikat). */
 export async function push(remote: Remote, profile: Profile, d: FinDB = db): Promise<Pick<SyncResult, 'pushed' | 'rejected' | 'state' | 'message'>> {
   const all = await d.txs.toArray();
-  const pending = all.filter((t) => t.sync !== 'synced' && !t.syncError)
+  const pending = all.filter((t) => t.sync !== 'synced')
     .sort((a, b) => Number(!!a.reversalOf) - Number(!!b.reversalOf) || a.clientCreatedAt.localeCompare(b.clientCreatedAt));
   console.log('[OUR FINANCE] Pemeriksaan push:', {
   jumlahTransaksi: all.length,
