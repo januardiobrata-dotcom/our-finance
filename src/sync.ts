@@ -35,6 +35,10 @@ export async function push(remote: Remote, profile: Profile, d: FinDB = db): Pro
   const all = await d.txs.toArray();
   const pending = all.filter((t) => t.sync !== 'synced' && !t.syncError)
     .sort((a, b) => Number(!!a.reversalOf) - Number(!!b.reversalOf) || a.clientCreatedAt.localeCompare(b.clientCreatedAt));
+  console.log('[OUR FINANCE] Pemeriksaan push:', {
+  jumlahTransaksi: all.length,
+  jumlahPending: pending.length
+});
   let pushed = 0, rejected = 0;
   for (const t of pending) {
     const reason = t.reversalOf ? all.find((x) => x.id === t.reversalOf)?.cancelReason : undefined;
