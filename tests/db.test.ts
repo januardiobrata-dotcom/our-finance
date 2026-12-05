@@ -11,7 +11,7 @@ beforeEach(async () => { await db.txs.clear(); await db.meta.clear(); });
 describe('penyimpanan lokal', () => {
   it('impor saldo awal hanya sekali', async () => {
     expect(await importOpening(OPEN, 'dio')).toEqual([]);
-    expect((await importOpening(OPEN, 'dio')).join()).toMatch(/sudah pernah/);
+    expect((await importOpening(OPEN, 'dio')).join()).toMatch(/sudah ada/);
     expect(totals(CHART, await loadTxs()).kekayaanBersih).toBe(1_200_000);
   });
   it('berkas saldo awal yang rusak ditolak dengan pesan jelas', async () => {

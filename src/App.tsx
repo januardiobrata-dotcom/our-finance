@@ -1,6 +1,9 @@
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { useRegisterSW } from 'virtual:pwa-register/react';
 import { B, CHART, GOLIVE, bankBalances, balances, cashflow, formatRupiah, parseRupiah, totals, type Designation, type Tx, type User } from './core';
-import { cancelTx, ensureAccruals, getUser, importOpening, loadTxs, saveTx, setUser, today } from './db';
+import { cancelTx, db, ensureAccruals, getMeta, importOpening, loadTxs, resetLocal, saveTx, setMeta, today } from './db';
+import { fetchProfile, signInGoogle, signOut, supabase, supabaseRemote } from './remote';
+import { syncNow, type Profile } from './sync';
 
 type Tab = 'beranda' | 'transaksi' | 'catat' | 'pengaturan';
 const NAMES: Record<string, string> = { 'TX-01': 'Pemasukan', 'TX-02': 'Pengeluaran', 'TX-03': 'Pengeluaran campuran', 'TX-04': 'Transfer', 'TX-05': 'Beli emas',
@@ -18,25 +21,101 @@ const sign = (t: Tx) => (t.type === 'TX-01' ? '+' : ['TX-02', 'TX-03', 'TX-15', 
 export default function App() {
   const [tab, setTab] = useState<Tab>('beranda');
   const [txs, setTxs] = useState<Tx[]>([]);
-  const [user, setU] = useState<User>('dio');
+  const [profile, setProfile] = useState<Profile | null>(null);
+  const [ready, setReady] = useState(false);
+  const [denied, setDenied] = useState<string | null>(null);
+  const [signedIn, setSignedIn] = useState(false);
+  const [net, setNet] = useState<'ok' | 'offline' | 'idle'>('idle');
+  const [busy, setBusy] = useState(false);
   const [msg, setMsg] = useState<{ ok: boolean; text: string } | null>(null);
+  const syncing = useRef(false);
+  const user: User = profile?.owner_key ?? 'dio';
+  const { needRefresh: [needRefresh], updateServiceWorker } = useRegisterSW();
+
   const reload = useCallback(async () => { await ensureAccruals(); setTxs(await loadTxs()); }, []);
-  useEffect(() => { getUser().then(setU); reload(); }, [reload]);
+  const runSync = useCallback(async () => {
+    if (syncing.current || !profile) return;
+    syncing.current = true; setBusy(true);
+    try {
+      const { data } = await supabase.auth.getSession();
+      setSignedIn(!!data.session);
+      if (!data.session) { setNet('idle'); return; }
+      await ensureAccruals();
+      const r = await syncNow(supabaseRemote, profile);
+      setNet(r.state);
+      if (r.message && r.state === 'ok') setMsg({ ok: false, text: r.message });
+    } finally { syncing.current = false; setBusy(false); setTxs(await loadTxs()); }
+  }, [profile]);
+
+  const acceptProfile = useCallback(async (p: Profile) => { setProfile(p); await setMeta('profile', p); }, []);
+  const checkProfile = useCallback(async () => {
+    const p = await fetchProfile().catch(() => 'offline' as const);
+    if (p === 'offline') return;
+    if (p === null) { setDenied('Akun Google ini belum terdaftar di OUR FINANCE.'); return; }
+    setDenied(null); await acceptProfile(p);
+  }, [acceptProfile]);
+
+  useEffect(() => {
+    (async () => {
+      const cached = await getMeta<Profile | null>('profile', null);
+      if (cached) setProfile(cached);
+      const { data } = await supabase.auth.getSession();
+      setSignedIn(!!data.session);
+      if (data.session) await checkProfile();
+      await reload(); setReady(true);
+      navigator.storage?.persist?.().catch(() => undefined);
+    })();
+    const { data: sub } = supabase.auth.onAuthStateChange((_e, session) => { setSignedIn(!!session); if (session) void checkProfile(); });
+    return () => sub.subscription.unsubscribe();
+  }, [reload, checkProfile]);
+
+  useEffect(() => {
+    if (!profile) return;
+    void runSync();
+    const on = () => void runSync(), vis = () => { if (document.visibilityState === 'visible') void runSync(); };
+    window.addEventListener('online', on); document.addEventListener('visibilitychange', vis);
+    const iv = setInterval(() => void runSync(), 60_000);
+    return () => { window.removeEventListener('online', on); document.removeEventListener('visibilitychange', vis); clearInterval(iv); };
+  }, [profile, signedIn, runSync]);
+
+  const pending = txs.filter((t) => t.sync !== 'synced' && !(t as { syncError?: string }).syncError).length;
+  const rejected = txs.filter((t) => (t as { syncError?: string }).syncError).length;
+  const status = !signedIn ? 'Belum masuk' : net === 'offline' || !navigator.onLine ? 'Offline' : busy ? 'Menyinkron…' : pending > 0 ? `Menunggu ${pending}` : 'Tersinkron';
   const hasOpening = txs.some((t) => t.idempotencyKey === 'saldo-awal');
+  const after = async (text: string) => { setMsg({ ok: true, text }); await reload(); void runSync(); };
+
+  if (!ready) return <div className="app"><div className="top"><h1>OUR FINANCE</h1></div></div>;
+  if (denied) return <div className="app"><div className="top"><h1>Akses ditolak</h1></div><div className="err">{denied}</div><div className="form"><button className="bt sec" onClick={async () => { await signOut(); await setMeta('profile', null); setDenied(null); setProfile(null); }}>Keluar dan coba akun lain</button></div></div>;
+  if (!profile) return (
+    <div className="app">
+      <div className="top"><div><h1>OUR FINANCE</h1><div className="sub">Keuangan keluarga Dio dan Novi</div></div></div>
+      <div className="card"><div className="t">Masuk</div><div className="m" style={{ margin: '4px 0 12px' }}>Hanya dua akun Google yang terdaftar yang bisa masuk. Login pertama butuh internet.</div>
+        <button className="bt" onClick={() => void signInGoogle()}>Masuk dengan Google</button></div>
+    </div>);
   const nav = (t: Tab, label: string) => <button className={tab === t ? 'on' : ''} onClick={() => { setTab(t); setMsg(null); }}>{label}</button>;
   return (
     <div className="app">
+      {needRefresh && <div className="ok" style={{ marginTop: 12 }}>Versi baru tersedia. <button className="small" onClick={() => void updateServiceWorker(true)}>Muat ulang</button></div>}
       {msg && <div className={msg.ok ? 'ok' : 'err'} role="status" style={{ marginTop: 12 }}>{msg.text}</div>}
-      {tab === 'beranda' && <Beranda txs={txs} hasOpening={hasOpening} user={user} go={setTab} />}
+      {tab === 'beranda' && <Beranda txs={txs} hasOpening={hasOpening} user={user} status={status} go={setTab} />}
       {tab === 'transaksi' && <Daftar txs={txs} user={user} onCancel={async (id) => {
         const reason = window.prompt('Alasan pembatalan (wajib):') ?? '';
-        const e = await cancelTx(id, reason, user); setMsg(e.length ? { ok: false, text: e.join(' ') } : { ok: true, text: 'Dibatalkan. Transaksi asli tetap tersimpan.' }); reload();
+        const e = await cancelTx(id, reason, user);
+        if (e.length) setMsg({ ok: false, text: e.join(' ') }); else await after('Dibatalkan. Transaksi asli tetap tersimpan.');
       }} />}
-      {tab === 'catat' && <Catat user={user} hasOpening={hasOpening} onSaved={async () => { setMsg({ ok: true, text: 'Tersimpan di HP ini.' }); await reload(); setTab('transaksi'); }} />}
-      {tab === 'pengaturan' && <Pengaturan txs={txs} user={user} setUser={async (u) => { await setUser(u); setU(u); }} onImport={async (f) => {
-        try { const e = await importOpening(JSON.parse(await f.text()), user); setMsg(e.length ? { ok: false, text: e.join(' ') } : { ok: true, text: 'Saldo awal berhasil diimpor.' }); reload(); }
-        catch { setMsg({ ok: false, text: 'Berkas bukan JSON yang valid.' }); }
-      }} />}
+      {tab === 'catat' && <Catat user={user} hasOpening={hasOpening} onSaved={async () => { await after('Tersimpan di HP ini dan dikirim saat online.'); setTab('transaksi'); }} />}
+      {tab === 'pengaturan' && <Pengaturan profile={profile} signedIn={signedIn} status={status} pending={pending} rejected={rejected} txs={txs} busy={busy}
+        onSync={() => void runSync()}
+        onLogin={() => void signInGoogle()}
+        onLogout={async () => { await signOut(); await setMeta('profile', null); setProfile(null); setSignedIn(false); }}
+        onImport={async (f) => {
+          try { const e = await importOpening(JSON.parse(await f.text()), user); if (e.length) setMsg({ ok: false, text: e.join(' ') }); else await after('Saldo awal berhasil diimpor.'); }
+          catch { setMsg({ ok: false, text: 'Berkas bukan JSON yang valid.' }); }
+        }}
+        onReset={async () => {
+          if ((window.prompt('Ini mengosongkan salinan di HP ini (data di server aman). Ketik HAPUS untuk lanjut:') ?? '') !== 'HAPUS') return;
+          await resetLocal(); await reload(); setMsg({ ok: true, text: 'Salinan lokal dikosongkan. Data akan ditarik ulang dari server.' }); void runSync();
+        }} />}
       <nav className="nav" aria-label="Navigasi utama">
         {nav('beranda', 'Beranda')}{nav('transaksi', 'Transaksi')}
         <button className="plus" aria-label="Catat transaksi" onClick={() => { setTab('catat'); setMsg(null); }}>+</button>
@@ -46,14 +125,14 @@ export default function App() {
   );
 }
 
-function Beranda({ txs, hasOpening, user, go }: { txs: Tx[]; hasOpening: boolean; user: User; go: (t: Tab) => void }) {
+function Beranda({ txs, hasOpening, user, status, go }: { txs: Tx[]; hasOpening: boolean; user: User; status: string; go: (t: Tab) => void }) {
   const tt = useMemo(() => totals(CHART, txs), [txs]);
   const banks = useMemo(() => bankBalances(CHART, txs), [txs]);
   const bal = useMemo(() => balances(CHART, txs), [txs]);
   const month = today().slice(0, 7), cf = useMemo(() => cashflow(CHART, txs, `${month}-01`, `${month}-31`), [txs, month]);
   const cash = banks.flatMap((b) => b.pockets).filter((p) => p.account.countsAsFamilyCash).reduce((s, p) => s + p.balance, 0);
   return (<>
-    <div className="top"><div><h1>OUR FINANCE</h1><div className="sub">Halo, {user === 'dio' ? 'Dio' : 'Novi'} · tersimpan di HP ini</div></div><span className="pill">Tahap A</span></div>
+    <div className="top"><div><h1>OUR FINANCE</h1><div className="sub">Halo, {user === 'dio' ? 'Dio' : 'Novi'}</div></div><span className="pill">{status}</span></div>
     {!hasOpening && <div className="card"><div className="t">Saldo awal belum ada</div><div className="m" style={{ margin: '4px 0 10px' }}>Impor berkas saldo awal di Pengaturan agar saldo dan kekayaan bersih tampil.</div><button className="bt sec" onClick={() => go('pengaturan')}>Buka Pengaturan</button></div>}
     <div className="hero"><div style={{ fontSize: 12, fontWeight: 600 }}>Kekayaan bersih keluarga</div><div className="big" style={{ margin: '4px 0 12px' }}>{formatRupiah(tt.kekayaanBersih)}</div>
       <div style={{ display: 'flex', gap: 8 }}><div className="mn">Aset<b>{formatRupiah(tt.aset)}</b></div><div className="mn">Utang pihak luar<b>{formatRupiah(tt.kewajiban)}</b></div></div></div>
@@ -129,15 +208,24 @@ function Catat({ user, hasOpening, onSaved }: { user: User; hasOpening: boolean;
     </div></>);
 }
 
-function Pengaturan({ txs, user, setUser, onImport }: { txs: Tx[]; user: User; setUser: (u: User) => void; onImport: (f: File) => void }) {
-  const exportAll = () => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify({ versi: 1, txs }, null, 2)], { type: 'application/json' })); a.download = `our-finance-cadangan-${today()}.json`; a.click(); };
+function Pengaturan(p: { profile: Profile; signedIn: boolean; status: string; pending: number; rejected: number; txs: Tx[]; busy: boolean;
+  onSync: () => void; onLogin: () => void; onLogout: () => void; onImport: (f: File) => void; onReset: () => void }) {
+  const download = (name: string, data: unknown) => { const a = document.createElement('a'); a.href = URL.createObjectURL(new Blob([JSON.stringify(data, null, 2)], { type: 'application/json' })); a.download = name; a.click(); };
+  const [oldBackup, setOldBackup] = useState<unknown>(null);
+  useEffect(() => { void getMeta<unknown>('tahapA_backup', null, db).then(setOldBackup); }, []);
+  const manager = p.profile.role === 'pengelola';
   return (<>
-    <div className="top"><div><h1>Pengaturan</h1><div className="sub">Tahap A · data hanya di HP ini</div></div></div>
-    <div className="card"><div className="t">Pengguna di HP ini</div><div className="m" style={{ marginBottom: 8 }}>Sementara dipilih manual; login Google datang di tahap B.</div>
-      <div className="chips" style={{ padding: 0 }}>{(['dio', 'novi'] as User[]).map((u) => <button key={u} className={user === u ? 'on' : ''} onClick={() => setUser(u)}>{u === 'dio' ? 'Dio (pengelola)' : 'Novi'}</button>)}</div></div>
-    <div className="card"><div className="t">Impor saldo awal</div><div className="m" style={{ margin: '4px 0 10px' }}>Pilih berkas saldo-awal-dio-novi.json (berkas pribadi, jangan diunggah ke GitHub).</div>
-      <input type="file" accept="application/json" onChange={(e) => e.target.files?.[0] && onImport(e.target.files[0])} /></div>
-    <div className="card"><div className="t">Cadangan lokal</div><div className="m" style={{ margin: '4px 0 10px' }}>Unduh seluruh transaksi sebagai berkas JSON dan simpan di tempat aman. Backup otomatis ke Google Sheets datang di tahap H.</div>
-      <button className="bt sec" onClick={exportAll}>Unduh cadangan</button></div>
+    <div className="top"><div><h1>Pengaturan</h1><div className="sub">{p.profile.display_name} · {manager ? 'Pengelola' : 'Anggota'} · {p.profile.email}</div></div></div>
+    <div className="card"><div className="t">Sinkronisasi: {p.status}</div>
+      <div className="m" style={{ margin: '4px 0 10px' }}>{p.pending} menunggu kirim · {p.rejected} ditolak server. Di iPhone, sinkron berjalan saat aplikasi dibuka.</div>
+      {!p.signedIn && <div className="err" style={{ margin: '0 0 10px' }}>Sesi login berakhir. Masuk lagi agar data terkirim.</div>}
+      {p.signedIn ? <button className="bt sec" disabled={p.busy} onClick={p.onSync}>Sinkron sekarang</button> : <button className="bt" onClick={p.onLogin}>Masuk dengan Google</button>}</div>
+    {manager && <div className="card"><div className="t">Impor saldo awal</div><div className="m" style={{ margin: '4px 0 10px' }}>Hanya sekali, di satu perangkat. Pilih saldo-awal-dio-novi.json (berkas pribadi, jangan diunggah ke GitHub). Perangkat lain menerimanya lewat sinkron.</div>
+      <input type="file" accept="application/json" onChange={(e) => e.target.files?.[0] && p.onImport(e.target.files[0])} /></div>}
+    <div className="card"><div className="t">Cadangan lokal</div><div className="m" style={{ margin: '4px 0 10px' }}>Unduh seluruh transaksi di HP ini. Backup otomatis ke Google Sheets datang di tahap H.</div>
+      <button className="bt sec" onClick={() => download(`our-finance-cadangan-${today()}.json`, { versi: 2, txs: p.txs })}>Unduh cadangan</button></div>
+    {oldBackup !== null && <div className="card"><div className="t">Data uji Tahap A</div><div className="m" style={{ margin: '4px 0 10px' }}>Data uji yang dulu ada di HP ini diamankan dan tidak ikut terkirim.</div>
+      <button className="bt sec" onClick={() => download('our-finance-data-uji-tahap-a.json', oldBackup)}>Unduh data uji</button></div>}
+    <div className="card"><div className="t">Akun</div><div className="chips" style={{ padding: '8px 0 0' }}><button onClick={p.onLogout}>Keluar</button><button onClick={p.onReset}>Kosongkan salinan lokal</button></div></div>
   </>);
 }

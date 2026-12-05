@@ -46,6 +46,8 @@ export interface Tx {
   clientCreatedAt: string;
   note?: string;
   journals: Journal[];
+  sync?: 'pending' | 'synced'; // khusus di perangkat: status kirim ke server
+  cancelSync?: 'pending' | 'synced';
 }
 export interface Meta {
   date: string;

@@ -1,5 +1,6 @@
 import type { Designation, Line, Meta, Tx, TxCode } from './types';
 import { CHART } from './coa';
+import { uuid5 } from './uuid';
 
 const uid = () => crypto.randomUUID();
 export const L = (accountId: string, side: 'D' | 'K', amount: number, designation?: Designation): Line =>
@@ -117,7 +118,7 @@ export function rentAccrual(month: string, amount = 900_000, recordedBy: 'dio' |
   const last = new Date(Date.UTC(y, m, 0)).getUTCDate();
   const key = `akrual-sewa:${month}`;
   return mk('TX-20', {
-    id: `sys-akrual-sewa-${month}`, idempotencyKey: key, source: 'sistem', recordedBy,
+    id: uuid5(key), idempotencyKey: key, source: 'sistem', recordedBy,
     date: `${month}-${String(last).padStart(2, '0')}`, description: `Beban sewa ${month} (otomatis)`,
   }, [[L(ACC.sewa, 'D', amount, 'keluarga'), L(ACC.utangSewa, 'K', amount)]]);
 }
@@ -151,7 +152,8 @@ export function opening(p: Meta & { balances: Record<string, number>; chart?: ty
   const d = lines.filter((l) => l.side === 'D').reduce((s, l) => s + l.amount, 0);
   const k = lines.filter((l) => l.side === 'K').reduce((s, l) => s + l.amount, 0);
   if (d !== k) lines.push(L(ACC.ekuitas, d > k ? 'K' : 'D', Math.abs(d - k)));
-  return mk('TX-18', { ...p, idempotencyKey: p.idempotencyKey ?? 'saldo-awal', source: p.source ?? 'sistem' }, [lines]);
+  const key = p.idempotencyKey ?? 'saldo-awal';
+  return mk('TX-18', { ...p, id: p.id ?? uuid5(key), idempotencyKey: key, source: p.source ?? 'sistem' }, [lines]);
 }
 
 /** TX-19 Pembatalan: asli ditandai dibatalkan, pembalik dibuat (sisi ditukar). Tidak ada yang dihapus. */
@@ -159,7 +161,7 @@ export function reverseTx(orig: Tx, reason: string, m: Meta): { original: Tx; re
   if (orig.status === 'dibatalkan') throw new Error('Transaksi sudah dibatalkan.');
   if (orig.reversalOf) throw new Error('Transaksi pembalik tidak dapat dibatalkan; buat transaksi baru.');
   if (!reason.trim()) throw new Error('Alasan pembatalan wajib diisi.');
-  const reversal = mk('TX-19', { ...m, description: `Pembalik: ${orig.description}`, idempotencyKey: `pembalik:${orig.id}` },
+  const reversal = mk('TX-19', { ...m, id: m.id ?? uuid5(`pembalik:${orig.id}`), description: `Pembalik: ${orig.description}`, idempotencyKey: `pembalik:${orig.id}` },
     orig.journals.map((j) => j.lines.map((l) => ({ ...l, side: (l.side === 'D' ? 'K' : 'D') as 'D' | 'K' }))));
   reversal.reversalOf = orig.id;
   return { original: { ...orig, status: 'dibatalkan', cancelReason: reason }, reversal };

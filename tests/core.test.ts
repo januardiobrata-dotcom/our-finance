@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { B, CHART, GOLIVE, balances, bankBalances, cashflow, expenseByAccount, familyCash, formatRupiah, missingAccrualMonths,
-  opening, parseRupiah, rentAccrual, reverseTx, totals, validateTx, type Meta, type Tx } from '../src/core';
+  opening, parseRupiah, rentAccrual, reverseTx, totals, uuid5, validateTx, type Meta, type Tx } from '../src/core';
 
 const m = (date = '2026-12-05', description = 'uji'): Meta => ({ date, description, recordedBy: 'dio' });
 // Data uji sengaja karangan (bukan data keluarga). Saldo awal: kas 6,5 jt; emas 5 jt; utang 10 jt; pasangan 3 jt.
@@ -221,5 +221,18 @@ describe('rupiah', () => {
   it('format dan baca', () => {
     expect(formatRupiah(1_234_567)).toBe('Rp1.234.567'); expect(formatRupiah(-1250)).toBe('−Rp1.250'); expect(formatRupiah(0)).toBe('Rp0');
     expect(parseRupiah('Rp 450.000')).toBe(450000); expect(parseRupiah('abc')).toBe(0);
+  });
+});
+
+describe('ID deterministik (anti-ganda lintas perangkat)', () => {
+  it('uuid5 sesuai vektor baku dan stabil', () => {
+    expect(uuid5('x')).toBe(uuid5('x')); expect(uuid5('x')).not.toBe(uuid5('y'));
+    expect(uuid5('x')).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-5[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
+  });
+  it('beban sewa, saldo awal, dan pembalik memakai ID yang sama di semua perangkat', () => {
+    expect(rentAccrual('2026-12').id).toBe(uuid5('akrual-sewa:2026-12'));
+    expect(opening({ ...m(), balances: { '1101': 1 } }).id).toBe(uuid5('saldo-awal'));
+    const t = B.expense({ ...m(), amount: 5, from: '1101', category: '5101', designation: 'keluarga' });
+    expect(reverseTx(t, 'x', m()).reversal.id).toBe(reverseTx(t, 'y', m('2026-12-09')).reversal.id);
   });
 });
